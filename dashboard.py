@@ -1,7 +1,7 @@
 """Bangkok District BI dashboard.
 
-Run from the SillyDataSci folder:
-    streamlit run BIDashboard/dashboard.py
+Run from the repo root:
+    streamlit run dashboard.py
 """
 from __future__ import annotations
 

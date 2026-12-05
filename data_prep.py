@@ -1,7 +1,7 @@
-"""Load and join the SillyDataSci datasets at the Bangkok district (เขต) level.
+"""Load and join the bus/CCTV/tax/housing datasets at the Bangkok district (เขต) level.
 
 Pure pandas (no Streamlit) so it can be tested standalone:
-    python BIDashboard/data_prep.py
+    python data_prep.py
 """
 from __future__ import annotations
 
@@ -11,9 +11,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parent.parent
-DATA = ROOT / "data"
-SCI = ROOT / "G10DataSci2110403" / "data_sci" / "raw_data"
+# All inputs live in this repo's own data/ folder, so the app is self-contained.
+DATA = Path(__file__).resolve().parent / "data"
+SCI = DATA
 
 OUTSIDE_BKK = "Outside Bangkok"
 STOP_RADIUS_FACTOR = 1.2
