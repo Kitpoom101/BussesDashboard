@@ -94,6 +94,35 @@ ALL_D, STOPS, ROUTE_D = T["districts"], T["stops"], T["route_district"]
 DET, CAMS, WEATHER, HOUSING = T["detections"], T["cameras"], T["weather"], T["housing"]
 CITY_MEDIAN = ALL_D[[c for c, _ in METRICS.values()]].median()
 
+
+@st.cache_data(show_spinner="Matching cameras to bus routes…")
+def camera_routes(radius: int) -> tuple[pd.DataFrame, pd.DataFrame]:
+    cr = dp.build_camera_routes(CAMS, T["route_stops"], T["routes"], T["trip_hourly"], radius)
+    return cr, dp.summarize_camera_routes(CAMS, cr, DET)
+
+
+def route_table(cr: pd.DataFrame) -> pd.DataFrame:
+    """Collapse camera x route x direction rows to one row per route."""
+    if cr.empty:
+        return pd.DataFrame()
+    best = cr.sort_values("dist_m").drop_duplicates("route_id").set_index("route_id")
+    per_cam = cr.groupby(["route_id", "camera_id"])["buses_per_day"].sum()  # both directions
+    out = pd.DataFrame({
+        "route": best["route_short_name"], "operator": best["operator"], "name": best["name_en"],
+        "nearest_stop": best["stop_name_en"], "dist_m": best["dist_m"].round(0),
+        "cameras": cr.groupby("route_id")["camera_id"].nunique(),
+        "buses_per_day": per_cam.groupby("route_id").max().round(0),
+    })
+    return out.sort_values(["buses_per_day", "dist_m"], ascending=[False, True]).reset_index(drop=True)
+
+
+ROUTE_COLS = {
+    "route": "Route", "operator": "Operator", "name": "Route name",
+    "nearest_stop": "Nearest stop", "dist_m": st.column_config.NumberColumn("Stop distance (m)", format="%d"),
+    "cameras": "Cameras", "buses_per_day": st.column_config.NumberColumn(
+        "Scheduled buses/day", format="%d", help="Both directions, 06:00–21:00, from GTFS headways."),
+}
+
 # ------------------------------------------------------------------ sidebar
 with st.sidebar:
     st.header("Filters")
@@ -103,12 +132,19 @@ with st.sidebar:
     ptypes = st.multiselect("Property types", list(dp.HOUSING_FILES), default=list(dp.HOUSING_FILES))
     liveries = st.multiselect("Vehicle liveries (CCTV)", LIVERY_ORDER, default=LIVERY_ORDER)
     include_outside = st.toggle("Include Sansiri projects outside Bangkok", value=False)
+    radius_m = st.slider("Camera ↔ bus-stop radius (m)", 100, 500, 200, step=50,
+                         help="A bus route counts as 'possibly seen' by a camera when one of its "
+                              "stops is within this distance of the camera. 200 m gives the best "
+                              "agreement between the timetable and what cameras detect.")
     st.caption("Leave *Districts* empty to include all 50.")
 
 sel_names = set(ALL_D.loc[ALL_D["label"].isin(picked), "thai_name"]) if picked else set(ALL_D["thai_name"])
 D = ALL_D[ALL_D["thai_name"].isin(sel_names)].copy()
 det = DET[DET["thai_name"].isin(sel_names) & DET["livery_group"].isin(liveries)]
 cams = CAMS[CAMS["thai_name"].isin(sel_names)]
+CAM_ROUTES, CAM_SUMMARY = camera_routes(radius_m)
+cr = CAM_ROUTES[CAM_ROUTES["camera_id"].isin(cams["camera_id"])]
+cs = CAM_SUMMARY[CAM_SUMMARY["camera_id"].isin(cams["camera_id"])]
 in_scope = HOUSING["thai_name"].isin(sel_names)
 if include_outside and not picked:
     in_scope |= HOUSING["thai_name"].eq(dp.OUTSIDE_BKK)
@@ -230,6 +266,101 @@ with tab_over:
         st.caption("Lines mark the city medians. Bubble size = population. Stops are assigned "
                    "to the nearest district centroid, so counts are approximate.")
 
+    # ---- which buses could each camera be seeing? (route stops x GTFS timetable)
+    st.divider()
+    st.subheader("Which buses could each camera be seeing?")
+    st.caption(f"Bus routes with a stop within **{radius_m} m** of a camera are its candidates "
+               "(change the radius in the sidebar). Scheduled volume comes from GTFS headways, "
+               "06:00–21:00, both directions.")
+    if cs.empty:
+        st.info("No CCTV cameras in the selected districts.")
+    else:
+        q = st.columns(4)
+        q[0].metric("Cameras with a stop in range", f"{(cs['candidate_routes'] > 0).sum()} / {len(cs)}",
+                    border=True)
+        q[1].metric("Candidate routes", f"{cr['route_id'].nunique():,}", border=True,
+                    help=f"Distinct routes passing at least one selected camera, of {len(T['routes'])}.")
+        q[2].metric("Median routes per camera", f"{cs['candidate_routes'].median():.0f}", border=True)
+        rho = cs["scheduled_per_day"].corr(cs["seen_per_100_snapshots"], method="spearman")
+        q[3].metric("Timetable vs. CCTV agreement", "—" if pd.isna(rho) else f"ρ = {rho:.2f}",
+                    border=True, help="Spearman rank correlation between scheduled buses near a "
+                                      "camera and city buses it detected per 100 snapshots.")
+
+        a, b = st.columns([3, 2], gap="large")
+        with a:
+            st.markdown("**Scheduled buses nearby vs. buses the camera actually saw**")
+            lab = pd.concat([cs.nlargest(3, "seen_per_100_snapshots"),
+                             cs.nlargest(2, "scheduled_per_day")]).drop_duplicates("camera_id")
+            fig = go.Figure(go.Scatter(
+                x=cs["scheduled_per_day"], y=cs["seen_per_100_snapshots"], mode="markers",
+                marker=dict(size=10, color=BLUE, opacity=0.75, line=dict(color=SURFACE, width=2)),
+                text=cs["label"].str.slice(0, 60),
+                customdata=np.column_stack([cs["candidate_routes"], cs["city_buses_seen"],
+                                            cs["camera_id"], cs["thai_name"].map(name_to_en)]),
+                hovertemplate=("<b>%{text}</b><br>Camera %{customdata[2]} · %{customdata[3]}"
+                               "<br>%{customdata[0]} candidate routes · %{x:,.0f} scheduled buses/day"
+                               "<br>%{customdata[1]} city buses seen (%{y:.1f} per 100 snapshots)"
+                               "<extra></extra>")))
+            fig.add_trace(go.Scatter(
+                x=lab["scheduled_per_day"], y=lab["seen_per_100_snapshots"], mode="text",
+                text=lab["camera_id"].map(lambda i: f"Cam {i}"), textposition="top center",
+                textfont=dict(color=INK2, size=11), hoverinfo="skip"))
+            fig.update_xaxes(title="Scheduled buses passing per day (routes stopping in range)",
+                             rangemode="tozero")
+            fig.update_yaxes(title="City buses seen per 100 snapshots", rangemode="tozero")
+            style(fig, 400, legend=False)
+            show(fig)
+            st.caption("Above the cloud: the camera sees more buses than the BMTA/TSB timetable "
+                       "explains (private joint-service routes aren't in this GTFS feed, or the view "
+                       "covers a busy junction). Near the floor: the camera likely faces away from "
+                       "the road those stops are on. 'Other vehicles' are excluded.")
+        with b:
+            st.markdown("**Hour of day: timetable vs. CCTV**")
+            sched = cr[[f"h{h}" for h in dp.CAPTURE_HOURS]].sum().to_numpy()
+            seen_df = det[det["livery_group"] != dp.OTHER_VEHICLES]
+            seen = seen_df[seen_df["hour"].between(6, 20)].groupby("hour").size() \
+                .reindex(dp.CAPTURE_HOURS, fill_value=0).to_numpy()
+            pct = lambda x: 100 * x / x.sum() if x.sum() else np.full(len(x), np.nan)
+            ht = pd.DataFrame({
+                "hour": [f"{h:02d}:00–{h + 1:02d}:00" for h in dp.CAPTURE_HOURS],
+                "sched": pct(sched), "seen": pct(seen), "n_seen": seen,
+            })
+            ht["diff"] = ht["seen"] - ht["sched"]
+            ht = ht[["hour", "sched", "seen", "diff", "n_seen"]]
+            st.dataframe(
+                ht, hide_index=True, width="stretch", height=35 * (len(ht) + 1) + 3,
+                column_config={
+                    "hour": "Hour",
+                    "sched": st.column_config.NumberColumn(
+                        "Timetable (%)", format="%.1f",
+                        help="Share of the day's scheduled buses passing the selected cameras."),
+                    "seen": st.column_config.NumberColumn(
+                        "CCTV (%)", format="%.1f", help="Share of the day's city buses detected."),
+                    "diff": st.column_config.NumberColumn(
+                        "CCTV − timetable (pts)", format="%+.1f",
+                        help="Positive: cameras see a bigger share of buses in this hour than the "
+                             "timetable predicts."),
+                    "n_seen": st.column_config.NumberColumn("Buses seen", format="%d",
+                                                            help="Whole week, selected cameras."),
+                })
+
+        st.markdown("**Candidate routes for one camera**")
+        cam_opts = cs.sort_values("city_buses_seen", ascending=False)
+        label_to_cam = dict(zip(cam_opts["label"].str.slice(0, 70) + " · "
+                                + cam_opts["thai_name"].map(name_to_en) + " (cam "
+                                + cam_opts["camera_id"].astype(str) + ")", cam_opts["camera_id"]))
+        cam_id = label_to_cam[st.selectbox("Camera", list(label_to_cam))]
+        row_c = cs[cs["camera_id"] == cam_id].iloc[0]
+        rt = route_table(cr[cr["camera_id"] == cam_id])
+        if rt.empty:
+            st.caption(f"No bus stop within {radius_m} m of this camera. Try a larger radius.")
+        else:
+            st.caption(f"{len(rt)} candidate routes · {row_c['scheduled_per_day']:,.0f} scheduled "
+                       f"buses/day nearby · {row_c['city_buses_seen']:,} city buses seen in "
+                       f"{row_c['image_count']:,} snapshots.")
+            st.dataframe(rt.drop(columns="cameras"), hide_index=True, width="stretch",
+                         column_config=ROUTE_COLS)
+
 # ------------------------------------------------------------------ bus traffic
 with tab_bus:
     if det.empty:
@@ -302,6 +433,7 @@ with tab_bus:
         fig.update_layout(bargap=0.3)
         style(fig, 22 * len(top) + 80, legend=False)
         show(fig)
+
 
 # ------------------------------------------------------------------ housing
 with tab_house:
@@ -437,6 +569,18 @@ with tab_drill:
             fig.update_layout(hovermode="x unified")
             style(fig, 320)
             show(fig)
+
+    st.subheader("Bus routes these cameras could be seeing")
+    dcr = CAM_ROUTES[CAM_ROUTES["camera_id"].isin(dcams["camera_id"])]
+    if dcams.empty:
+        st.caption("No CCTV cameras in this district.")
+    elif dcr.empty:
+        st.caption(f"No bus stop within {radius_m} m of this district's cameras.")
+    else:
+        drt = route_table(dcr)
+        st.caption(f"{len(drt)} routes stop within {radius_m} m of at least one of the "
+                   f"{len(dcams)} cameras. Scheduled buses/day is for the busiest camera on that route.")
+        st.dataframe(drt, hide_index=True, width="stretch", column_config=ROUTE_COLS, height=320)
 
     st.subheader("Weather at this district's cameras (25–31 Aug 2026)")
     w = WEATHER[WEATHER["thai_name"] == name]
