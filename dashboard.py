@@ -5,6 +5,8 @@ Run from the repo root:
 """
 from __future__ import annotations
 
+import importlib
+
 import numpy as np
 import pandas as pd
 import plotly.express as px
@@ -13,6 +15,11 @@ from plotly.subplots import make_subplots
 import streamlit as st
 
 import data_prep as dp
+
+# A long-running Streamlit process (e.g. a deployed app after an update) can still hold the copy of
+# data_prep it imported before the weather functions existed. Reloading updates that module in place.
+if not all(hasattr(dp, f) for f in ("summarize_weather", "build_camera_hours", "weather_effect")):
+    dp = importlib.reload(dp)
 
 st.set_page_config(page_title="Bangkok District BI", page_icon="🚌", layout="wide")
 
